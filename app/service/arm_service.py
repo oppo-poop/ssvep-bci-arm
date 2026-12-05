@@ -262,11 +262,7 @@ class Controller:
             cmd = [PY_PICK, str(PICK), "--color", color,
                    "--no-place", "--hold-here"]
         else:
-            _t = time.perf_counter()
-            self.refresh_trays(log=True)
-            _timing("refresh_trays", time.perf_counter() - _t, color=color)
-            cmd = [PY_PICK, str(PICK), "--auto", "--color", color,
-                   "--no-place", "--hold-here", "--no-show"]
+            cmd = [PY_PICK, str(PICK), "--pick", color, "--no-show"]
         _t = time.perf_counter()
         rc, out = self._run(cmd, timeout=240)
         _timing("pick_subprocess", time.perf_counter() - _t, color=color, rc=rc)
@@ -287,17 +283,8 @@ class Controller:
             # 固定位置：按颜色查 pads[color]，不需要托盘像素
             cmd = [PY_PICK, str(PICK), "--place-only", "--color", color]
         else:
-            uv = self.trays.get(color)
-            if uv is None:
-                self.refresh_trays(log=True)
-                uv = self.trays.get(color)
-            if uv is None:
-                return self._resp(label, "no_tray",
-                                  "没有 %s 托盘像素；放 data/vision/trays.json "
-                                  "或先跑 detect_color.py --pads" % color)
-            cmd = [PY_PICK, str(PICK), "--place-only",
-                   "--drop-u", "%.1f" % uv[0], "--drop-v", "%.1f" % uv[1],
-                   "--no-show"]
+            # 托盘不固定：每次投放由 pick_vision.py --place <color> 现场实时识别托盘
+            cmd = [PY_PICK, str(PICK), "--place", color, "--no-show"]
         _t = time.perf_counter()
         rc, out = self._run(cmd, timeout=240)
         _timing("place_subprocess", time.perf_counter() - _t,

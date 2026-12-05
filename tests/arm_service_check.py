@@ -61,8 +61,8 @@ def main():
     check(r["state"] == "ok" and r["holding"] == "red", "取红成功，holding=red")
     r = c.execute("place green")
     check(r["state"] == "ok" and r["holding"] is None, "放绿成功，holding 清空")
-    check(any(c[0] == "run" and "--place-only" in c[1] for c in calls),
-          "place 走 pick.py --place-only")
+    check(any(c[0] == "run" and "--place" in c[1] for c in calls),
+          "place 走 pick_vision.py --place <color>")
     r = c.execute("place blue")
     check(r["state"] == "no_object", "手上没物料时 place 返回 no_object")
 

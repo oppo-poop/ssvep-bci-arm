@@ -416,6 +416,8 @@ def main():
                     help="等待到达的最长秒数；给了就用 TF 校验并返回退出码")
     ap.add_argument("--tol", type=float, default=5.0, help="到位容差（毫米），默认 5")
     ap.add_argument("--force", action="store_true", help="跳过任务工作区检查")
+    ap.add_argument("--pipe", action="store_true",
+                    help="常驻管道模式：只初始化一次 ROS 节点，从 stdin 逐行接收指令并输出 @@DONE <rc>")
     ap.add_argument("--timeout", type=float, default=2.0,
                     help="等待订阅者连接的秒数。原来是 5 秒，但 task 每步新建一次 CLI，"
                          "11 步光等发现就烧掉 55 秒。2 秒够用；若出现丢命令再加回去")
@@ -428,6 +430,44 @@ def main():
             print("⚠ 没有发现订阅者：arm_moveit_write 没在跑？")
             print("  先起：bash scripts/sim_up.sh")
             return EXIT_FAIL
+
+        if args.pipe:
+            # 常驻管道模式：供 pick_vision.py 复用，彻底消除每步重复 source/rclpy/DDS 冷启动
+            print("@@READY", flush=True)
+            while True:
+                raw = sys.stdin.readline()
+                if not raw:
+                    break
+                line = raw.strip()
+                if not line:
+                    continue
+                if line in ("quit", "exit"):
+                    print("@@DONE 0", flush=True)
+                    break
+                toks = shlex.split(line)
+                l_wait, l_tol, l_force = 0.0, 5.0, False
+                cmd_toks = []
+                i = 0
+                while i < len(toks):
+                    t = toks[i]
+                    if t == "--wait" and i + 1 < len(toks):
+                        l_wait = float(toks[i + 1]); i += 2
+                    elif t == "--tol" and i + 1 < len(toks):
+                        l_tol = float(toks[i + 1]); i += 2
+                    elif t == "--timeout" and i + 1 < len(toks):
+                        i += 2  # 节点已就绪，忽略单条 timeout
+                    elif t == "--force":
+                        l_force = True; i += 1
+                    else:
+                        cmd_toks.append(t); i += 1
+                try:
+                    rc = handle(node, cmd_toks, l_force, l_wait, l_tol)
+                    rc_int = EXIT_OK if rc is None or rc == "quit" else int(rc)
+                except Exception as exc:  # noqa: BLE001
+                    print("❌ 执行异常：%s" % exc)
+                    rc_int = EXIT_FAIL
+                print("@@DONE %d" % rc_int, flush=True)
+            return EXIT_OK
 
         if args.command:
             rc = handle(node, args.command, args.force, args.wait, args.tol)

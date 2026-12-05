@@ -405,116 +405,169 @@ def find_ros_setup():
     return None
 
 
-def run_cli(args, timeout=45):
-    """调 roarm_cli.py，返回 (退出码, 合并输出)。自动 source ROS + 工作区。"""
+_CLI_PIPE = {"proc": None, "buf": b""}
+
+
+def _close_cli_pipe():
+    p = _CLI_PIPE.get("proc")
+    _CLI_PIPE["proc"] = None
+    _CLI_PIPE["buf"] = b""
+    if p is not None and p.poll() is None:
+        try:
+            if p.stdin:
+                p.stdin.write(b"quit\n")
+                p.stdin.flush()
+            p.wait(timeout=2)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+
+atexit.register(_close_cli_pipe)
+
+
+def _read_pipe_lines(p, sel):
+    """非阻塞读取所有已到达的完整行（bufsize=0 + os.read，彻底避免 selectors 缓冲死锁）。"""
+    out = []
+    if sel.select(timeout=0.02):
+        chunk = os.read(p.stdout.fileno(), 4096)
+        if chunk:
+            _CLI_PIPE["buf"] += chunk
+    while b"\n" in _CLI_PIPE["buf"]:
+        raw_line, _CLI_PIPE["buf"] = _CLI_PIPE["buf"].split(b"\n", 1)
+        out.append(raw_line.decode("utf-8", "replace") + "\n")
+    return out
+
+
+def _ensure_cli_pipe():
+    p = _CLI_PIPE.get("proc")
+    if p is not None and p.poll() is None:
+        return p, None
     ros = find_ros_setup()
     if ros is None:
         sys.exit("找不到 /opt/ros/*/setup.bash")
     if not os.path.isfile(WS_SETUP):
         sys.exit("工作区没构建：%s 不存在" % WS_SETUP)
-    # 每次调用都是新进程，DDS 发现默认只等 2 秒；偶尔会不够，表现为
-    # "⚠ 这些话题没有订阅者：pose、gripper"（2026-10-21 踩到，夹爪没闭上）。
-    # 统一放宽到 5 秒，并且放在子命令**前面**，避免 argparse 混淆。
-    full = list(args)
-    if "--timeout" not in full:
-        full = ["--timeout", "5.0"] + full
-    inner = "set +u; source %s; source %s; exec /usr/bin/python3 %s %s" % (
-        shlex.quote(ros), shlex.quote(WS_SETUP), shlex.quote(CLI),
-        " ".join(shlex.quote(str(a)) for a in full))
-    # 用 Popen 而不是 run：机械臂走一条轨迹要 1~3 秒，这段时间主线程本来是
-    # 空等。改成轮询 stdout 的同时刷新画面，就能做到"动作期间画面也在动"，
-    # 而且 imshow 全在主线程（后台线程 imshow 会把这套 OpenCV 后端搞崩）。
+    inner = "set +u; source %s; source %s; exec /usr/bin/python3 -u %s --timeout 5.0 --pipe" % (
+        shlex.quote(ros), shlex.quote(WS_SETUP), shlex.quote(CLI))
+    try:
+        _CLI_PIPE["buf"] = b""
+        p = subprocess.Popen(
+            ["bash", "-c", inner],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, bufsize=0,
+        )
+    except Exception as e:
+        return None, "启动常驻控臂进程失败：%s" % e
+
+    sel = selectors.DefaultSelector()
+    sel.register(p.stdout.fileno(), selectors.EVENT_READ)
+    boot_lines, t0 = [], time.time()
+    try:
+        while time.time() - t0 < 15.0:
+            if _ABORT["flag"]:
+                p.kill()
+                return None, "已取消"
+            if PEEK is not None:
+                PEEK.pump(fresh=True)
+            for line in _read_pipe_lines(p, sel):
+                if line.strip() == "@@READY":
+                    _CLI_PIPE["proc"] = p
+                    return p, None
+                boot_lines.append(line)
+            if p.poll() is not None:
+                break
+    finally:
+        sel.close()
+    p.kill()
+    return None, "常驻控臂进程启动失败：" + "".join(boot_lines)[-400:]
+
+
+def run_cli(args, timeout=45):
+    """通过常驻 roarm_cli.py --pipe 发送指令，返回 (退出码, 输出)。"""
     _t_cli = time.perf_counter()
     _op = str(args[0]) if args else "?"
     if _op == "grip" and len(args) > 1:
         _op = "grip_" + str(args[1])
-    try:
-        p = subprocess.Popen(["bash", "-c", inner],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, bufsize=1)
-    except Exception as e:
-        record("cli:" + _op, time.perf_counter() - _t_cli)
-        return 1, "启动子进程失败：%s" % e
 
-    lines, timed_out, t0 = [], False, time.time()
+    p, err = _ensure_cli_pipe()
+    if p is None:
+        record("cli:" + _op, time.perf_counter() - _t_cli)
+        return (130 if _ABORT["flag"] else 1), (err or "")
+
+    cmd_line = (" ".join(shlex.quote(str(a)) for a in args) + "\n").encode("utf-8")
+    try:
+        p.stdin.write(cmd_line)
+        p.stdin.flush()
+    except Exception as e:
+        _close_cli_pipe()
+        record("cli:" + _op, time.perf_counter() - _t_cli)
+        return 1, "写入控臂管道失败：%s" % e
+
+    lines, rc, timed_out, t0 = [], None, False, time.time()
     sel = selectors.DefaultSelector()
-    sel.register(p.stdout, selectors.EVENT_READ)
+    sel.register(p.stdout.fileno(), selectors.EVENT_READ)
     try:
         while True:
             if _ABORT["flag"]:
-                # Ctrl+C：只终止这条 roarm_cli 子进程＝取消轨迹，
-                # controller 会下发"保持当前角度"，臂停在原地。
                 p.kill()
+                _CLI_PIPE["proc"] = None
+                _CLI_PIPE["buf"] = b""
                 break
             if PEEK is not None:
-                PEEK.pump(fresh=True)        # ← 画面就在这里持续刷新
+                PEEK.pump(fresh=True)
             if time.time() - t0 > timeout:
                 timed_out = True
                 p.kill()
+                _CLI_PIPE["proc"] = None
+                _CLI_PIPE["buf"] = b""
                 break
-            for key, _ in sel.select(timeout=0.02):
-                line = key.fileobj.readline()
-                if line:
-                    lines.append(line)
+            for line in _read_pipe_lines(p, sel):
+                if line.startswith("@@DONE "):
+                    try:
+                        rc = int(line.split()[1])
+                    except ValueError:
+                        rc = 1
+                    break
+                lines.append(line)
+            if rc is not None:
+                break
             if p.poll() is not None:
+                _CLI_PIPE["proc"] = None
+                _CLI_PIPE["buf"] = b""
                 break
-        rest = p.stdout.read() or ""
-        if rest:
-            lines.append(rest)
     finally:
         sel.close()
-        try:
-            p.stdout.close()
-        except Exception:
-            pass
-        p.wait()
 
-    if _ABORT["flag"]:
-        record("cli:" + _op, time.perf_counter() - _t_cli)
-        return 130, "用户中断（Ctrl+C）"
-    if timed_out:
-        record("cli:" + _op, time.perf_counter() - _t_cli)
-        return 124, "子进程超时 %ss" % timeout
     record("cli:" + _op, time.perf_counter() - _t_cli)
-    return p.returncode, "".join(lines).strip()
+    out = "".join(lines)
+    if _ABORT["flag"]:
+        return 130, out + "\n(已取消)"
+    if timed_out:
+        return 124, out + "\n(外层超时 %ds)" % timeout
+    return (1 if rc is None else rc), out
 
-
-#: 是否把 roarm_cli 的逐行输出全打出来（`--verbose`）。
-#: 默认**过滤掉"关节角(度): ..."那类行** —— 一步一行、一行 6 个数，
-#: 一场三色流程下来能刷掉上百行，把真正要看的结果全淹了（2026-10-28 用户要求）。
-#: 排查姿态/奇异点问题时再加 --verbose。
 VERBOSE = False
-
-
-#: 精简输出（2026-11-01 用户要求"终端输出精简即可"）。
-#: 每步都刷「→ 目标 / ✅ 到位 误差 x.xx mm 用时 x.xs / 实际 …」太吵，
-#: 一屏看不到重点。QUIET 只保留：
-#:   · 步骤标题（[2/7] 之类，自己 print 的不受影响）
-#:   · 目标点 / 实际落点（判断走没走对，必须留）
-#:   · 警告与失败（⚠ ❌ ⛔）
-#: 成功时的「✅ 到位」和「用时」收掉。要全部输出就加 --verbose。
 QUIET = True
-
 
 def show(out):
     for line in out.splitlines():
         s = line.strip()
-        if not s:
-            continue
-        if not VERBOSE and s.startswith("关节角"):
-            continue
-        if QUIET and s.startswith(("✅ 到位", "❌ 未到位")):
-            continue          # 成功/失败确认，步骤标题里已经说明了
-        print("    " + s)
+        if not s: continue
+        if not VERBOSE and s.startswith('关节角'): continue
+        if QUIET and s.startswith(('✅ 到位', '❌ 未到位')): continue
+        print('    ' + s)
+
+RE_ACTUAL = re.compile(r'实际\s*x=\s*([-\d.]+)\s*y=\s*([-\d.]+)\s*z=\s*([-\d.]+)')
 
 
-RE_ACTUAL = re.compile(r"实际\s*x=\s*([-\d.]+)\s*y=\s*([-\d.]+)\s*z=\s*([-\d.]+)")
 RE_POS = re.compile(r"当前位置\s*x=\s*([-\d.]+)\s*y=\s*([-\d.]+)\s*z=\s*([-\d.]+)")
-RE_ERR = re.compile(r"误差\s*([-\d.]+)\s*mm")
+RE_ERR = re.compile(r"误差\s*([\d.]+)\s*mm")
 
 
 def parse_actual(out):
-    """从输出里抠出实测末端位置（mm）。"""
     m = RE_ACTUAL.findall(out)
     if not m:
         return None
@@ -528,14 +581,12 @@ def parse_err(out):
 
 
 def read_pose():
-    """单独调一次 where，拿当前稳定位置（mm）。拿不到返回 None。"""
     rc, out = run_cli(["where"], timeout=20)
     m = RE_POS.findall(out)
     if not m:
         return None
     x, y, z = (float(v) for v in m[-1])
     return np.array([x * 1000.0, y * 1000.0, z * 1000.0])
-
 
 def cli_pose(xyz_mm, wait, tol, force, allow_far=False, retries=2, settle=True):
     """走一个位姿。settle=False 时不做"停一下再读真值"的复查。
@@ -595,9 +646,8 @@ def cli_pose(xyz_mm, wait, tol, force, allow_far=False, retries=2, settle=True):
             # 现在：本来就够准（<8mm）的，直接用 CLI 报的数，不再复查；
             # 只有误差偏大时才多花那 3 秒去取真值（标定要用）。
             err = parse_err(out)
-            need_recheck = settle and (err is None or err > 8.0)
-            if need_recheck:
-                time.sleep(0.4)
+            # 提速：cli:pose 已返回实测位姿 act 时不再额外 sleep 0.4s + 调 where
+            if settle and act is None:
                 settled = read_pose()
                 if settled is not None:
                     act = settled
@@ -1088,157 +1138,141 @@ class Peek:
         return hits[0]
 
 
+def detect_tray_uv(img, color, exclude_uv=None, min_area=1500,
+                   calib=None, z_drop=None):
+    """按 config/static/vision.json 中 colors.<color>.tray 的 HSV 实时检测托盘中心像素 (u, v)。
+    若提供 calib=(T_base_cam, K, dist) 与 z_drop，则自动过滤掉桌面可达范围外的背景色块。
+    """
+    vcfg = json.loads(paths.VISION_JSON.read_text(encoding="utf-8"))
+    tr = vcfg.get("colors", {}).get(color, {}).get("tray", [])
+    if not tr:
+        return None, 0
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    m = np.zeros(hsv.shape[:2], np.uint8)
+    for lo, hi in tr:
+        m |= cv2.inRange(hsv, tuple(lo), tuple(hi))
+    if exclude_uv is not None:
+        cv2.circle(m, (int(round(exclude_uv[0])), int(round(exclude_uv[1]))), 75, 0, -1)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, _, st, ct = cv2.connectedComponentsWithStats(m, 8)
+    cands = []
+    for i in range(1, n):
+        area = int(st[i, cv2.CC_STAT_AREA])
+        if area < min_area or area > 45000:
+            continue
+        u_, v_ = float(ct[i][0]), float(ct[i][1])
+        if calib is not None and z_drop is not None:
+            P = pixel_to_base(u_, v_, calib[0], calib[1], calib[2], z_drop)
+            if P is None:
+                continue
+            bx, by = float(P[0]) * 1000.0, float(P[1]) * 1000.0
+            if not (250.0 <= bx <= 740.0 and -420.0 <= by <= 380.0):
+                continue
+        cands.append((area, (u_, v_)))
+    if cands:
+        best_area, best_uv = max(cands, key=lambda x: x[0])
+        return best_uv, best_area
+    return None, 0
+
+
 # ---------------------------------------------------------------- 主流程
 def main():
     global Z_CMD_OFFSET_M        # 必须先声明：下面 argparse 的默认值要读它
-    ap = argparse.ArgumentParser(description="视觉引导抓取（一条命令）")
+    ap = argparse.ArgumentParser(
+        description="视觉引导抓放（核心仅需 --pick / --place 两个参数，默认全自动识别）",
+        epilog=(
+            "示例:\n"
+            "  python3 app/control/pick_vision.py --pick red --place blue   # 抓红物料放到蓝托盘\n"
+            "  python3 app/control/pick_vision.py --pick red                # 仅抓红物料并举着\n"
+            "  python3 app/control/pick_vision.py --place blue              # 仅放到蓝托盘\n"
+            "  python3 app/control/pick_vision.py --pick red --dry-run      # 空跑看识别与坐标\n"
+            "  python3 app/control/pick_vision.py --probe                   # 点选悬停体检\n"
+            "  python3 app/control/pick_vision.py --measure-offset --save-offset"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    # 核心两参数
+    ap.add_argument("--pick", choices=("red", "green", "blue", "yellow"), default=None,
+                    help="夹取指定颜色物料（不传 --place 时仅抓起举着）")
+    ap.add_argument("--place", dest="place_color", choices=("red", "green", "blue"), default=None,
+                    help="放置到指定颜色托盘（实时动态识别托盘，不传 --pick 时仅投放）")
+    # 常用运行与调试参数
     ap.add_argument("--dry-run", action="store_true", help="只算目标点并出图，不动机械臂")
-    ap.add_argument("--from-file", default=None, metavar="PNG",
-                    help="不连相机，从已有图片读（离线调检测/反投影）")
-    ap.add_argument("--color", default="blue", choices=("red", "green", "blue", "yellow"),
-                    help="找哪种颜色的物料（HSV 阈值见 COLOR_RANGES）")
-    ap.add_argument("--u", type=float, default=None, help="手动指定像素 u")
-    ap.add_argument("--v", type=float, default=None, help="手动指定像素 v")
-    ap.add_argument("--z-grasp", type=float, default=None, help="抓取平面高度（米）")
-    ap.add_argument("--dz", type=float, default=0.0, help="抓取高度微调（米），负数更低")
-    ap.add_argument("--standoff", type=float, default=0.06, help="预抓取抬高（米），默认 60mm")
-    ap.add_argument("--lift-extra", type=float, default=60.0, metavar="MM",
-                    help="夹住后**再**额外抬高多少 mm（默认 60）。只影响抬起那一步，"
-                         "不动预抓取点 —— 抬不够高、横移会蹭到东西时就加这个。"
-                         "2026-11-01 实测默认 60 才够（原来 0 时横移会蹭已放物料）")
-    ap.add_argument("--min-pre-z", type=float, default=0.13,
-                    help="预抓取最低高度（米），默认 0.13")
-    ap.add_argument("--tol", type=float, default=15.0,
-                    help="到位容差（毫米）。机械臂绝对定位本身 10~30mm，"
-                         "设 5 会一直判失败；预抓取/抬起用 15 够，抓取点可单独收紧")
-    ap.add_argument("--no-show", action="store_true",
-                    help="不开画面窗口（只跑流程）；无窗口且未给 --u/--v 时"
-                         "自动走颜色识别。点选模式必须有窗口。")
-    ap.add_argument("--wait", type=float, default=90.0,
-                    help="每个位姿最长等待（秒）。臂慢的时候别设小，超时会主动取消轨迹，"
-                         "等于半路停车（2026-10-23 踩过：30s 只走了 100mm）")
-    ap.add_argument("--tag", default="", help="给这次记录打标签")
-    ap.add_argument("--offset", type=float, nargs=3, default=None,
-                    metavar=("X", "Y", "Z"),
-                    help="临时指定夹爪偏移（夹爪系 mm），覆盖 grasp_offset.json")
-    ap.add_argument("--no-lift", action="store_true", help="闭合后不要抬起来")
-    ap.add_argument("--probe", action="store_true",
-                    help="只移到物料上方悬停、不下降不闭合，方便用眼睛量偏差")
-    ap.add_argument("--measure-offset", action="store_true",
-                    help="停在预抓取点（x/y 按当前偏移移动，z 在物料上方），"
-                         "输入实测指尖-物料 x/y 偏差，计算新的夹爪偏移；不下降不夹取")
-    ap.add_argument("--save-offset", action="store_true",
-                    help="配合 --measure-offset：把计算结果写回 grasp_offset.json")
-    ap.add_argument("--probe-lift", type=float, default=40.0,
-                    help="--probe 时停在抓取点上方多少 mm，默认 40")
-    ap.add_argument("--dxy", type=float, nargs=2, metavar=("DX", "DY"),
-                    help="在偏移基础上再把 link6 挪 (DX,DY) mm（世界系；只试算，不写文件）")
-    ap.add_argument("--record", action="store_true",
-                    help="配合 --probe：回车时把这次「视觉 + 当时的 dxy」记成一个标定点")
-    ap.add_argument("--click", dest="click", action="store_true", default=True,
-                    help="弹窗左键点选物料（**默认**）；点哪算哪，不受蓝色阈值/背景干扰")
-    ap.add_argument("--auto", dest="click", action="store_false",
-                    help="不弹窗，自动识别指定颜色（原来那套）")
-    ap.add_argument("--no-tray-mask", action="store_true",
-                    help="自动识别时不减掉同色托盘 HSV 掩码（默认按 colors.mask_tray）")
-    ap.add_argument("--snap-color", action="store_true",
-                    help="点选后吸附到最近的 --color 颜色块几何中心，"
-                         "减小手点落在顶面/边缘的误差")
-    ap.add_argument("--snap-radius-px", type=float, default=80.0,
-                    help="--snap-color 时允许的最大吸附距离（像素），默认 80")
-    ap.add_argument("--max-area", type=float, default=params.MAX_AREA_PX,
-                    metavar="PX",
-                    help="自动识别时忽略面积超过该值的候选（默认 %.0f，"
-                         "用于排除大片托盘；0=不限制）" % params.MAX_AREA_PX)
-    ap.add_argument("--no-tall", action="store_true",
-                    help="自动识别时不优先选高而实心的候选（默认优先，"
-                         "用于区分圆柱物料和扁平托盘/背景布）")
-    ap.add_argument("--place", choices=("swap", "origin"), default="swap",
-                    help="抓完放哪：swap=左→右/右→左/中间随机（默认），origin=放回原处")
-    ap.add_argument("--auto-place", action="store_true",
-                    help="不点选投放位置，直接用 --place 的自动规则（默认会弹窗让你点）")
-    ap.add_argument("--drop-rect", type=float, nargs=4,
-                    default=[0.38, -0.30, 0.60, 0.30],
-                    metavar=("X1", "Y1", "X2", "Y2"),
-                    help="画在画面上的推荐投放区（物料坐标，米），"
-                         "默认 x 0.38~0.60、y -0.30~0.30")
-    ap.add_argument("--drop-standoff", type=float, default=160.0,
-                    metavar="MM",
-                    help="点选投放位置前先往后退多少 mm（朝底座方向），"
-                         "让臂别挡住桌面；默认 160，0 = 不退")
-    ap.add_argument("--place-dxy", type=float, nargs=2, default=None,
-                    metavar=("DX", "DY"),
-                    help="点选投放的固定微调（物料坐标 mm），比如放下去总是偏 "
-                         "y+8 就写 --place-dxy 0 -8。注意方向是**世界系**："
-                         "x+ = 远离底座，y+ = 往画面左侧偏")
-    ap.add_argument("--place-lift", type=float, default=0.0, metavar="MM",
-                    help="搬运时比投放高度再抬多高（mm）。**默认 0 = 老行为**"
-                         "（用出发时的 z 当悬停高度）。传 130 才会抬到"
-                         "『投放高度+130』，用于避免横移时撞倒已经放好的物料。"
-                         "三色流程（cap/vision_arm_color.py）会自己传这个值，"
-                         "单独用本脚本时保持 0 就不会改变原有动作")
-    ap.add_argument("--verbose", action="store_true",
-                    help="把每步的关节角等细节都打出来（排查姿态问题时用）")
-    ap.add_argument("--lift-pull-r", type=float, default=0.0, metavar="MM",
-                    help="抬起时若水平半径超过这个值，就**斜着往回收**再抬。"
-                         "**默认 0 = 老行为**（纯垂直抬）。传 500 会让伸展位形"
-                         "（半径 600mm 以上）也能升上去 —— 那个位形垂直抬不动。"
-                         "同样由三色流程自己传")
-    ap.add_argument("--save-place-dxy", action="store_true",
-                    help="把本次 --place-dxy 写进 xy_correction.json，下次不用再写")
-    ap.add_argument("--place-dz", type=float, default=None, metavar="MM",
-                    help="投放松爪高度的微调（mm，负数更低）。默认读 json 的 "
-                         "place_dz_mm；只影响松爪那一步，不动抓取")
-    ap.add_argument("--drop-z", type=float, default=None, metavar="M",
-                    help="点选投放时用的桌面高度（米）。默认用 z_g - 物料高/2，"
-                         "即把物料中心高度换算成桌面；还偏高/偏低就用它微调")
-    ap.add_argument("--drop-u", type=float, default=None,
-                    help="外部给定投放像素 u（脑电/上位机用），给了就不弹窗点选")
-    ap.add_argument("--drop-v", type=float, default=None,
-                    help="外部给定投放像素 v，需与 --drop-u 一起用")
-    ap.add_argument("--place-left", type=float, nargs=2, default=[0.46, 0.11],
-                    metavar=("X", "Y"), help="左侧投放槽（物料坐标，米），默认 0.46 0.11")
-    ap.add_argument("--place-right", type=float, nargs=2, default=[0.46, -0.10],
-                    metavar=("X", "Y"), help="右侧投放槽（物料坐标，米），默认 0.46 -0.10")
-    ap.add_argument("--random-x", type=float, nargs=2, default=[0.42, 0.52],
-                    metavar=("X0", "X1"), help="中间随机投放的 x 范围（米）")
-    ap.add_argument("--random-y", type=float, nargs=2, default=[-0.04, 0.06],
-                    metavar=("Y0", "Y1"), help="中间随机投放的 y 范围（米）")
-    ap.add_argument("--side-mm", type=float, default=30.0,
-                    help="y 超过这个绝对值就算在左/右侧，默认 30mm")
-    ap.add_argument("--no-place", action="store_true",
-                    help="抓成功后不要放回原处（默认会放回去，方便连续试）")
-    ap.add_argument("--place-only", action="store_true",
-                    help="**物料已经在爪里**：跳过拍照/找抓点/下降/闭合，"
-                         "直接从投放段开始（--drop-u/--drop-v 给投放点）。"
-                         "三色流程的\"举起→拍投放侧→选贴纸→放下\"用它")
-    ap.add_argument("--hold-here", action="store_true",
-                    help="配合 --no-place：举着物料停在原地、不回 home。"
-                         "给三色流程拍投放侧照片用（回 home 会把物料搬出视野）")
-    ap.add_argument("--no-home", action="store_true",
-                    help="跳过开始前的复位（默认会先回 home，避免从上次失败的位置起步）")
-    ap.add_argument("--z-offset-mm", type=float, default=Z_CMD_OFFSET_M * 1000.0,
-                    help="命令端 z 补偿（mm），默认 %.1f；想让整体再降就传负数"
-                         % (Z_CMD_OFFSET_M * 1000.0))
-    ap.add_argument("--no-z-offset", action="store_true",
-                    help="关掉 z 命令补偿（回到 2026-10-26 之前的行为）")
-    ap.add_argument("--no-zfix", action="store_true",
-                    help="不做 z 落点补偿（默认会量一次偏差再补发一次，把落点压进 ±3mm）")
-    ap.add_argument("--no-force", action="store_true", help="目标超工作区时不自动加 --force")
-    ap.add_argument("--allow-far", action="store_true",
-                    help="允许 x/y 超出任务工作区（默认拒绝，防止臂去撞限位）")
-    ap.add_argument("--max-reach-mm", type=float,
-                    default=params.MAX_PICK_RADIUS_MM,
-                    help="抓取点距底座的软上限（毫米），默认 %.0f。"
-                         "这是经验值，不是机械极限；超过需 --allow-far"
-                         % params.MAX_PICK_RADIUS_MM)
-    ap.add_argument("--no-x-comp", action="store_true",
-                    help="关闭远端 x 的 +20/-8 经验补偿（换爪或手动核对后用）")
-    ap.add_argument("--no-xy-offsets", action="store_true",
-                    help="关闭 xy_offsets.json 的左/中/右分档补偿（调试或对比时用）")
-    ap.add_argument("--image", default=None,
-                    help="叠加结果图保存路径")
+    ap.add_argument("--no-show", action="store_true", help="无窗口模式（服务/后台调用）")
+    ap.add_argument("--click", action="store_true", help="改用弹窗手动点选物料（默认全自动识别）")
+    ap.add_argument("--grasp-mm", type=float, default=float(os.environ.get("ROARM_GRASP_MM", "30.0")),
+                    help="抓取闭合目标间距 mm（默认 30.0）")
+    # 标定与体检参数
+    ap.add_argument("--probe", action="store_true", help="悬停在物料上方不下降，目测检查偏差")
+    ap.add_argument("--measure-offset", action="store_true", help="在预抓取位测量并计算夹爪 TCP 偏移")
+    ap.add_argument("--save-offset", action="store_true", help="配合 --measure-offset 写回 grasp_offset.json")
+    ap.add_argument("--offset", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
+                    help="临时覆盖夹爪局部偏移 (mm)")
+    ap.add_argument("--record", action="store_true", help="配合 --probe 记录标定点")
+    # 可选微调 / 外部像素接口
+    ap.add_argument("--drop-u", type=float, default=None, help="可选：外部指定投放像素 u")
+    ap.add_argument("--drop-v", type=float, default=None, help="可选：外部指定投放像素 v")
+    ap.add_argument("--z-grasp", type=float, default=None, help="抓取平面高度（米，默认读 scene_real.yaml）")
+    ap.add_argument("--drop-z", type=float, default=None, help="投放桌面高度（米，默认 z_g - 物高/2）")
+    ap.add_argument("--dz", type=float, default=0.0, help="抓取高度微调（米）")
+    ap.add_argument("--wait", type=float, default=90.0, help="单位姿最长等待秒数（默认 90）")
+    ap.add_argument("--tol", type=float, default=15.0, help="到位容差 mm（默认 15）")
+    ap.add_argument("--no-force", action="store_true", help="超工作区时不自动加 --force")
+    ap.add_argument("--allow-far", action="store_true", help="允许超出推荐工作区")
     args = ap.parse_args()
+
+    # 将精简后的 --pick / --place 映射到内部状态，所有冗余旧开关统一采用最优默认值
+    if args.pick is None and args.place_color is None and args.drop_u is None:
+        if not (args.probe or args.measure_offset):
+            ap.error("请至少指定 --pick <颜色> 或 --place <颜色>（或 --probe / --measure-offset）")
+        args.click = True  # 纯 --probe / --measure-offset 未指定颜色时默认点选
+
+    args.place_only = (args.pick is None) and (args.place_color is not None or args.drop_u is not None)
+    args.no_place = (args.pick is not None) and (args.place_color is None) and (args.drop_u is None)
+    args.hold_here = False
+    args.auto_place = (args.place_color is not None)
+    args.color = args.pick or args.place_color or "red"
+
+    # 最优默认值（无需每次手敲一堆开关）
+    args.from_file = None
+    args.u = None
+    args.v = None
+    args.standoff = 0.06
+    args.lift_extra = 60.0
+    args.min_pre_z = 0.13
+    args.tag = ""
+    args.no_lift = False
+    args.probe_lift = 40.0
+    args.dxy = None
+    args.no_tray_mask = False
+    args.snap_color = False
+    args.snap_radius_px = 80.0
+    args.max_area = params.MAX_AREA_PX
+    args.no_tall = False
+    args.place = "swap"
+    args.drop_rect = [0.38, -0.30, 0.60, 0.30]
+    args.drop_standoff = 160.0
+    args.place_dxy = None
+    args.place_lift = 0.0
+    args.verbose = False
+    args.lift_pull_r = 0.0
+    args.save_place_dxy = False
+    args.place_dz = None
+    args.place_left = [0.46, 0.11]
+    args.place_right = [0.46, -0.10]
+    args.random_x = [0.42, 0.52]
+    args.random_y = [-0.04, 0.06]
+    args.side_mm = 30.0
+    args.no_home = False
+    args.z_offset_mm = Z_CMD_OFFSET_M * 1000.0
+    args.no_z_offset = False
+    args.no_zfix = True          # 默认关闭冗余 z 补偿（提速）
+    args.no_x_comp = True        # 默认关闭旧远端 x 经验补偿
+    args.no_xy_offsets = False
+    args.max_reach_mm = params.MAX_PICK_RADIUS_MM
+    args.image = None
+
     atexit.register(dump_timings)
     set_timing_mode("place" if args.place_only else "pick")
     install_sigint()        # Ctrl+C = 取消当前动作 + 保持位置，不是直接退出
@@ -1355,7 +1389,7 @@ def main():
             lv.set_status("[7/7] closing grip + home" if close_grip
                           else "[7/7] going home")
         if close_grip:
-            cli_grip("close")
+            cli_grip("close", wait=0)
             print("  夹爪已闭合")
         rc2, out2 = run_cli(["home", "--wait", "%.1f" % args.wait, "--tol", "35.0"],
                             timeout=args.wait + 25)
@@ -1585,8 +1619,20 @@ def main():
     # 算抓点、下降、闭合、抬起）全部跳过，直接把"当前夹着的物料"送过去。
     if args.place_only:
         if args.drop_u is None or args.drop_v is None:
-            print("❌ --place-only 必须同时给 --drop-u / --drop-v（投放点）")
-            return 1
+            if not args.place_color:
+                print("❌ 仅投放模式请指定 --place <red|green|blue> 或 --drop-u/--drop-v")
+                return 1
+            print("\n[P/7] 实时拍照识别 %s 托盘…" % args.place_color)
+            _pimg = grab_frame()
+            save_preview(_pimg, "place_view.png")
+            _tuv, _tarea = detect_tray_uv(_pimg, args.place_color, calib=(T_base_cam, K, dist), z_drop=z_drop)
+            if _tuv is None:
+                print("❌ 画面里未识别到 %s 托盘（最大块 %d px），请用 tune_colors.py --color %s --kind tray 调阈值"
+                      % (args.place_color, _tarea, args.place_color))
+                return 1
+            args.drop_u, args.drop_v = _tuv
+            print("  ✓ 识别到 %s 托盘像素 (%.0f, %.0f) area=%d"
+                  % (args.place_color, args.drop_u, args.drop_v, _tarea))
         if args.dry_run:
             print("--place-only --dry-run：不动机械臂")
             return 0
@@ -1626,7 +1672,6 @@ def main():
         # 报错、整条 home 命令根本不执行（2026-11-03 日志开头那句
         # "unrecognized arguments: --close-grip"，还被当成"臂有固定偏差"糊弄过去）。
         _t_home = time.perf_counter()
-        cli_grip("close")
         rc, out = run_cli(["home", "--wait", "%.1f" % args.wait, "--tol", "40.0"],
                           timeout=args.wait + 25)
         show(out)
@@ -1899,8 +1944,8 @@ def main():
         return 2
 
     # ---- 5) 执行
-    print("\n1 秒后开始动作，手离机械臂远一点…")
-    time.sleep(1.0)
+    print("\n开始动作，手离机械臂远一点…")
+    time.sleep(0.2)
 
     rec = dict(ts=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                tag=args.tag, u="%.1f" % uv[0], v="%.1f" % uv[1],
@@ -1944,7 +1989,7 @@ def main():
     if lv is not None:
         lv.set_status("[1/7] opening grip")
     _t = time.perf_counter()
-    rc, _ = cli_grip("open", 20)
+    rc, _ = cli_grip("open", wait=0)
     record("pick_grip_open", time.perf_counter() - _t)
     if rc != 0:
         print("  ⚠ 张开没确认到位，继续（多数情况下已经张开）")
@@ -2132,7 +2177,7 @@ def main():
     # 而下面紧接着就把 2~22 mm 的误差判成"抓稳"了 —— 说明本来就预期到不了。
     # 空爪到底要 3.4 秒（move_ms 3000 + 驱动 400 ms 缓冲），5 秒刚好留一点余量。
     _t = time.perf_counter()
-    _grasp_mm = float(os.environ.get("ROARM_GRASP_MM", "30.0"))
+    _grasp_mm = float(args.grasp_mm)
     _grasp_deg = params.deg_of_gap(_grasp_mm)
     _rc_g, _out_g = run_cli(
         ["grip_deg", "%.1f" % _grasp_deg, "--wait", "%.1f" % GRIP_WAIT, "--tol", "5.0"],
@@ -2260,30 +2305,18 @@ def main():
                 print("  后退 %.0f mm 到 link6 (%+.0f, %+.0f, %+.0f)，"
                       "投放区应该看得见了" % (moved, *act))
 
-    # ---- 5.5-auto) --auto-place 实时动态识别同色托盘（不依赖固定 trays.json）
+    # ---- 5.5-auto) 动态实时识别目标颜色托盘（使用首帧干净画面，不依赖固定 trays.json）
     if args.auto_place and args.drop_u is None and args.drop_v is None:
-        _vcfg = json.loads(paths.VISION_JSON.read_text(encoding="utf-8"))
-        _tr = _vcfg.get("colors", {}).get(args.color, {}).get("tray", [])
-        if _tr:
-            _hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-            _m = np.zeros(_hsv.shape[:2], np.uint8)
-            for _lo, _hi in _tr:
-                _m |= cv2.inRange(_hsv, tuple(_lo), tuple(_hi))
-            # 挖掉刚抓走物料的区域（半径 75px），避免同色物料与托盘互相干扰
-            _pu, _pv = int(round(uv[0])), int(round(uv[1]))
-            cv2.circle(_m, (_pu, _pv), 75, 0, -1)
-            _m = cv2.morphologyEx(_m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-            _m = cv2.morphologyEx(_m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-            _n, _, _st, _ct = cv2.connectedComponentsWithStats(_m, 8)
-            _best = max(((int(_st[i, cv2.CC_STAT_AREA]), _ct[i]) for i in range(1, _n)),
-                        default=(0, None), key=lambda x: x[0])
-            if _best[0] >= 1500:
-                args.drop_u, args.drop_v = float(_best[1][0]), float(_best[1][1])
-                print("  自动投放：实时识别 %s 托盘像素 (%.0f, %.0f) area=%d"
-                      % (args.color, args.drop_u, args.drop_v, _best[0]))
-            else:
-                print("  ⚠ 未识别到 %s 托盘（最大块 %d px），请用 tune_colors.py --color %s --kind tray 调阈值"
-                      % (args.color, _best[0], args.color))
+        _tcolor = args.place_color or args.color
+        _excl = uv if _tcolor == args.color else None
+        _tuv, _tarea = detect_tray_uv(img, _tcolor, exclude_uv=_excl, calib=(T_base_cam, K, dist), z_drop=z_drop)
+        if _tuv is not None:
+            args.drop_u, args.drop_v = _tuv
+            print("  自动投放：实时识别 %s 托盘像素 (%.0f, %.0f) area=%d"
+                  % (_tcolor, args.drop_u, args.drop_v, _tarea))
+        else:
+            print("  ⚠ 未识别到 %s 托盘（最大块 %d px），请用 tune_colors.py --color %s --kind tray 调阈值"
+                  % (_tcolor, _tarea, _tcolor))
 
     # ---- 5.5a) 外部给定投放像素（脑电选点 / 上位机调用）：不弹窗、不点选
     manual_slot = None          # 物料坐标（mm），None = 走 --place 的自动规则

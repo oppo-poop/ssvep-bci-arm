@@ -276,8 +276,8 @@ start_all() {
   #         示教/粗定位：VELOCITY=0.15 ACCELERATION=0.30（约 9 mm/s）
   #         acceleration 默认 -1.0 = 交给 MoveIt 用 joint_limits.yaml 的值。
   # ⚠ 提速前先确认抖动已修好（cello_controller 已改整段单命令），快了更抖。
-  local vel="${VELOCITY:-0.10}"
-  local acc="${ACCELERATION:--1.0}"
+  local vel="${VELOCITY:-0.40}"
+  local acc="${ACCELERATION:-0.50}"
   msg "启动执行节点（velocity_scaling=$vel, acceleration_scaling=$acc）…"
   setsid ros2 launch cello_moveit_config arm_moveit_write.launch.py \
     velocity_scaling:="$vel" acceleration_scaling:="$acc" > "$NODELOG" 2>&1 &

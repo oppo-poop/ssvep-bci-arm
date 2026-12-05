@@ -74,7 +74,7 @@ def find_camera_index():
     return devs[0][0]
 
 
-def grab_frame(w=1280, h=720, index=None, warmup=12, tries=2):
+def grab_frame(w=1280, h=720, index=None, warmup=24, tries=2):
     """抓一帧彩色图（BGR）。失败时 sys.exit。
 
     Args:
@@ -96,6 +96,11 @@ def grab_frame(w=1280, h=720, index=None, warmup=12, tries=2):
 
     for _ in range(warmup):
         cap.read()
+    # 防止 Astra Pro 冷启动自动曝光过曝发白（pick_no_blue.png 现象）：均值亮度 >205 时继续等收敛
+    for _ in range(25):
+        ok_w, fw = cap.read()
+        if ok_w and fw is not None and float(fw.mean()) <= 205.0:
+            break
 
     img = None
     for _ in range(tries):
