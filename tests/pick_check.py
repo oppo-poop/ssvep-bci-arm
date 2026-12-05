@@ -83,11 +83,28 @@ mod.parse_actual = lambda out: None
 mod.parse_err = lambda out: 0.0          # 触发不了 settle 复查
 
 real_cli_pose = mod.cli_pose
+#: 只有真正发出去的 `pose` 才算，`where` 是读位的辅助查询
+def _forced():
+    poses = [a for a in captured if a and a[0] == "pose"]
+    return bool(poses) and "--force" in poses[-1]
+
+
 TGT = [571.0, 181.0, 40.0]               # 日志里的投放点 link6(mm)
 
+# 2026-12-05：z 补偿 -0.001 → +0.014（config/vision.json）。边界检查用的是
+# **未补偿**的意图 z（cli_pose 里 bad = out_of_bounds((x,y,z))），所以 40mm
+# 这个点照样判超界、照样补 --force——只是发出去的 z 从 39mm 变成 54mm。
+# 原用例的期望值没变，改的只是注释里的来历。
+captured.clear()
 rc, _ = quiet(real_cli_pose, TGT, 90.0, 15.0, True, False)
-check("--force" in captured[-1],
-      "投放点 (571,181,72)：z 超界 + x/y 超 CLI 区 → 自动加 --force")
+check(_forced(),
+      "投放点 (571,181,40→发54mm)：z 未补偿值超界 → 自动加 --force")
+
+# z 真超界（20mm，补偿后 34mm < 45mm）仍要走自动补 --force 那条路
+captured.clear()
+rc_z, _ = quiet(real_cli_pose, [571.0, 181.0, 20.0], 90.0, 15.0, True, False)
+check(_forced(),
+      "z 真超界 (571,181,20mm)：仍自动加 --force（bug 不能复发）")
 
 # 2026-11-08：config/robot.json 的 bounds 与 vision.json 的 reach 已统一，
 # 真实配置构造不出"超 CLI 区但仍在可达包络内"的点 —— 这正是要的结果。
@@ -96,7 +113,7 @@ _OLD_CLI = dict(mod.CLI_BOUNDS)
 mod.CLI_BOUNDS = {"x": (0.278, 0.45), "y": (-0.30, 0.11), "z": (0.074, 0.438)}
 captured.clear()
 rc2, _ = quiet(real_cli_pose, [571.0, 181.0, 97.0], 90.0, 15.0, True, False)
-check("--force" in captured[-1],
+check(_forced(),
       "CLI 区收窄时 (571,181,97) 自动补 --force（机制仍在）")
 mod.CLI_BOUNDS = _OLD_CLI
 
