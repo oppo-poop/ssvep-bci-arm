@@ -55,8 +55,9 @@ def main():
 
     ap = argparse.ArgumentParser(description="实时滑块调 HSV 并直接写入 config/static/vision.json")
     ap.add_argument("--color", default="green", choices=colors)
-    ap.add_argument("--kind", default="material", choices=("material", "tray"),
-                    help="调物料(material)还是托盘(tray)，默认 material")
+    ap.add_argument("--kind", default="material", choices=("material", "tray", "pad"),
+                    help="material=物料柱子的掩码 / tray=抓取时从物料掩码里减掉的托盘 / "
+                         "pad=detect_color --pads 与 find_pads 找色纸用的阈值")
     ap.add_argument("--index", type=int, default=0, help="多段区间时调第几段（如红物料第 2 段用 --index 1）")
     ap.add_argument("--freeze", action="store_true", help="启动即冻结首帧")
     args = ap.parse_args()

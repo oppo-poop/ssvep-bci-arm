@@ -88,11 +88,33 @@ RANGES = _ranges()
 #: 纸 11000~15000 mm²，柱子 5800~8900 mm²，`find_pads` 的 min_area_mm2=8000
 #: 正好卡在中间。换物料尺寸时这条线要跟着重算。
 PAD_NAMES = ("red", "green", "blue")
-PAD_RANGES = {
+#: 下面这份是**兜底默认值**，只在 vision.json 没有对应 `pad` 段时生效。
+#: 现场换位置/换光照要重调时，用
+#:     python3 tools/diag/tune_colors.py --color red --kind pad
+#: 写进 `config/static/vision.json` 的 `colors.<c>.pad`，覆盖这里 ——
+#: 否则托盘阈值就只有「改代码」一条路，而换场地是每天的常态。
+_PAD_DEFAULTS = {
     "red":   ([(130, 90, 50)], [(180, 255, 255)]),
     "green": ([(45, 90, 80)], [(97, 255, 255)]),
     "blue":  ([(98, 90, 50)], [(150, 255, 255)]),
 }
+
+
+def _pad_ranges():
+    """默认值打底，vision.json 的 colors.<c>.pad 有就整段替换。"""
+    out = {n: (list(lo_list), list(hi_list))
+           for n, (lo_list, hi_list) in _PAD_DEFAULTS.items()}
+    for name, d in params.VISION.get("colors", {}).items():
+        if name not in out:
+            continue
+        segs = d.get("pad")
+        if segs:
+            out[name] = ([tuple(lo) for lo, _hi in segs],
+                         [tuple(hi) for _lo, hi in segs])
+    return out
+
+
+PAD_RANGES = _pad_ranges()
 #: 多档“降低 S、抬高 V”的组合，用来兜住被照白的纸。先到先得，不覆盖已找到的颜色。
 PAD_PASSES = ((None, None), (75, 130), (40, 170))
 
