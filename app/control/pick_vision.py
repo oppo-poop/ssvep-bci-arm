@@ -1193,7 +1193,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     # 核心两参数
-    ap.add_argument("--pick", choices=("red", "green", "blue", "yellow"), default=None,
+    ap.add_argument("--pick", choices=tuple(params.COLOR_RANGES), default=None,
                     help="夹取指定颜色物料（不传 --place 时仅抓起举着）")
     ap.add_argument("--place", dest="place_color", choices=("red", "green", "blue"), default=None,
                     help="放置到指定颜色托盘（实时动态识别托盘，不传 --pick 时仅投放）")
