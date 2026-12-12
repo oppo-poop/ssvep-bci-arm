@@ -204,6 +204,17 @@ def run_live(args, calib, z_grasp, z_table):
                     else:
                         why = (report.get(name) or ["无候选"])[-1]
                         print("  %-6s ✗ %s" % (name, why))
+                if pads is not None:
+                    line = []
+                    for name in cd.PAD_NAMES:
+                        p = pads.get(name)
+                        if p:
+                            line.append("%s(%3.0f,%3.0f) %.0fmm²"
+                                        % (name, p["uv"][0], p["uv"][1],
+                                           p["area_mm2"]))
+                        else:
+                            line.append("%s 未找到" % name)
+                    print("  pads: " + "  ".join(line))
             else:
                 print("  " + status)
                 if found.get(color) is None:
