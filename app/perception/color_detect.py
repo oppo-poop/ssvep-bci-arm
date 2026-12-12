@@ -84,9 +84,13 @@ RANGES = _ranges()
 #: 物料是固定柱子，可以卡窄；纸是随手买的卡纸，色相跨度大、还会被灯照白。
 #: 红纸的 H 下限 2026-12-12 从 165 放到 130：现场红纸实测落在 130~165，
 #: 165 起会把整张纸漏掉（`red纸✗ green纸✓ blue纸✓`）。
-#: 代价是红纸与红柱色相重叠，不能再靠 H 区分 —— 改由**物理面积**分开：
-#: 纸 11000~15000 mm²，柱子 5800~8900 mm²，`find_pads` 的 min_area_mm2=8000
-#: 正好卡在中间。换物料尺寸时这条线要跟着重算。
+#: 代价是红纸与红柱色相重叠，不能再靠 H 区分 —— 改由**物理面积**分开。
+#: 2026-12-12 现场实测（同一场地）：
+#:     柱子  red 5785 / green 8319 / blue 8449 mm²
+#:     色纸  red 17900 / green 14797 / blue 10910 mm²
+#: 所以 `find_pads` 的 min_area_mm2 从 8000 提到 **10000**：
+#: 8000 时蓝柱 8449 会混进托盘（现场就发生了，uv 与蓝柱完全重合）。
+#: 换物料/换纸尺寸时这条线要跟着重算。
 PAD_NAMES = ("red", "green", "blue")
 #: 下面这份是**兜底默认值**，只在 vision.json 没有对应 `pad` 段时生效。
 #: 现场换位置/换光照要重调时，用
@@ -359,7 +363,7 @@ def area_mm2(calib, z_plane, uv, area_px):
 _PAD_V_MEAN = {"red": 90.0, "green": 90.0, "blue": 90.0}
 
 
-def _pads_once(img, calib, z_table, min_area_mm2=8000.0,
+def _pads_once(img, calib, z_table, min_area_mm2=10000.0,
                max_area_mm2=40000.0, edge_margin=4, edge_v_min=170.0,
                fill_min=0.40, aspect_range=(0.40, 2.50), cluster_mm=60.0,
                s_min=None, s_floor=None, v_min=None, reach_mm=None,
@@ -485,7 +489,7 @@ def _pads_once(img, calib, z_table, min_area_mm2=8000.0,
     return out
 
 
-def find_pads(img, calib, z_table, min_area_mm2=8000.0,
+def find_pads(img, calib, z_table, min_area_mm2=10000.0,
               max_area_mm2=40000.0, edge_margin=4, edge_v_min=170.0,
               fill_min=0.40, aspect_range=(0.40, 2.50), cluster_mm=60.0,
               s_min=None, s_floor=None, v_min=None, reach_mm=None,
