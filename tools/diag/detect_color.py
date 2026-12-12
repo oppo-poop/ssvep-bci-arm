@@ -99,7 +99,8 @@ def draw(img, found, color, pads=None, all_mode=False):
         parts = []
         for name in cd.PAD_NAMES:
             p = pads.get(name)
-            parts.append("%s纸%s" % (name, "✓" if p else "✗"))
+            # cv2.putText 画不了 ✓/✗（会渲染成 ?），一律用 ASCII，顺便带上面积
+            parts.append("%s %s" % (name, "%.0f" % p["area_mm2"] if p else "-"))
         status += "  pads: " + " ".join(parts)
     bar_w = min(out.shape[1] - 16, 18 + 9 * len(status))
     cv2.rectangle(out, (8, 8), (8 + bar_w, 38), (32, 32, 32), -1)
