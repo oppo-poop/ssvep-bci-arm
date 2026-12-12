@@ -151,7 +151,12 @@ MAX_AREA_PX = float(_DETECT.get("max_area_px", 20000.0))
 #: 13420 vs 7092）。物料是固定尺寸的柱子，用 mm² 才稳定；同时也天然和
 #: 托盘（find_pads 用 8000~40000 mm²）分开 —— 柱子约 3~5k，色纸 10k 以上。
 MATERIAL_MIN_AREA_MM2 = float(_DETECT.get("material_min_area_mm2", 1200.0))
-MATERIAL_MAX_AREA_MM2 = float(_DETECT.get("material_max_area_mm2", 8000.0))
+MATERIAL_MAX_AREA_MM2 = float(_DETECT.get("material_max_area_mm2", 11000.0))
+#: 物料区/托盘区在基座 x 上的分界（mm）。现场布局是**物料在左、托盘在右**，
+#: 两群之间空出 141mm（柱子 x 437~594，色纸 x 735 起），分界 670 落在正中间。
+#: 这是比面积更本质的判据：柱子挪近时面积会涨到 9600、快贴上 11000 的天花板，
+#: 但 x 位置不会骗人。0 = 不启用。
+SPLIT_X_MM = float(_DETECT.get("split_x_mm", 0.0))
 
 
 # ---------------------------------------------------------------- 校验

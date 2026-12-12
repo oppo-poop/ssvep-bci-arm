@@ -53,6 +53,10 @@ MAX_AREA = float(_DETECT.get("max_area_px", 16000.0))
 #: 柱子 3~5k mm²，色纸 10k+，这一条同时起"别把托盘当物料"的作用。
 MIN_AREA_MM2 = params.MATERIAL_MIN_AREA_MM2
 MAX_AREA_MM2 = params.MATERIAL_MAX_AREA_MM2
+#: 物料区 / 托盘区在基座 x 上的分界（mm），0 = 不启用。
+#: 现场是「物料在左、托盘在右」，比面积判据更本质：
+#: 柱子挪近时面积会涨（蓝柱 8449→9600，快贴上 11000），x 位置不会骗人。
+SPLIT_X_MM = params.SPLIT_X_MM
 ASPECT_RANGE = tuple(_DETECT.get("aspect_range", (0.30, 2.60)))
 MIN_SHAPE = float(_DETECT.get("min_shape", 1.05))
 BIG_AREA = float(_DETECT.get("big_area_px", 1000.0))
@@ -287,6 +291,11 @@ def find_targets(img, calib, z_grasp, exclude_uv=(), exclude_r=120.0,
                             % (u, v, c["area"]))
                 continue
             a_mm2 = area_mm2(calib, z_grasp, c["uv"], c["area"])
+            if SPLIT_X_MM > 0 and P[0] > SPLIT_X_MM:
+                drop.append("(%4.0f,%4.0f) %dx%d %4.0fmm² 基座x=%+.0f 在托盘区"
+                            "（>%.0f），不是物料"
+                            % (u, v, bw, bh, a_mm2, P[0], SPLIT_X_MM))
+                continue
             if a_mm2 < min_area_mm2:
                 drop.append("(%4.0f,%4.0f) %dx%d %4.0fmm² < %.0f，太小"
                             % (u, v, bw, bh, a_mm2, min_area_mm2))
@@ -430,6 +439,11 @@ def _pads_once(img, calib, z_table, min_area_mm2=10000.0,
                         log("  ✗ %s纸 %s 基座(%+.0f,%+.0f) 超出可达范围"
                             % (NAMES_CN.get(name, name), tag, P[0], P[1]))
                     continue
+            if SPLIT_X_MM > 0 and P[0] < SPLIT_X_MM:
+                if log:
+                    log("  ✗ %s纸 %s 基座x=%+.0f 在物料区（<%.0f），不是托盘"
+                        % (NAMES_CN.get(name, name), tag, P[0], SPLIT_X_MM))
+                continue
             if a_mm2 < min_area_mm2:
                 if log:
                     log("  ✗ %s纸 %s 面积偏小（<%.0f），可能是物料"
