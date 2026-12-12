@@ -42,13 +42,14 @@ BGR = {"red": (0, 0, 255), "green": (0, 255, 0),
 
 
 def detect(img, color, calib, z_grasp, z_table, max_area, no_tall,
-           with_pads=False):
+           with_pads=False, pad_log=None):
     shape_kw = {}
     if no_tall:
         shape_kw = {"min_shape": 0.0, "aspect_range": (0.0, 99.0)}
     found, report = cd.find_targets_adaptive(
         img, calib, z_grasp, max_area=max_area, **shape_kw)
-    pads = cd.find_pads(img, calib, z_table) if with_pads else None
+    pads = (cd.find_pads(img, calib, z_table, log=pad_log)
+            if with_pads else None)
     return found, report, pads
 
 
@@ -139,7 +140,8 @@ def run_image(args, calib, z_grasp, z_table):
     if img is None:
         sys.exit("读不到图片：%s" % args.image)
     found, report, pads = detect(img, args.color, calib, z_grasp, z_table,
-                                 args.max_area, args.no_tall, args.pads)
+                                 args.max_area, args.no_tall, args.pads,
+                                 pad_log=print if args.pad_log else None)
     for name in COLORS:
         hit = found.get(name)
         if hit:
@@ -181,7 +183,8 @@ def run_live(args, calib, z_grasp, z_table):
         if not ok or img is None:
             continue
         found, report, pads = detect(img, color, calib, z_grasp, z_table,
-                                     args.max_area, args.no_tall, args.pads)
+                                     args.max_area, args.no_tall, args.pads,
+                                     pad_log=print if args.pad_log else None)
         out, status = draw(img, found, color, pads, all_mode=args.all)
         cv2.imshow(win, out)
         key = cv2.waitKey(1) & 0xFF
@@ -240,6 +243,8 @@ def main():
                     help="关闭“立着”/宽高比形态判据")
     ap.add_argument("--pads", action="store_true",
                     help="同时检测红/绿/蓝投放色纸（托盘）")
+    ap.add_argument("--pad-log", action="store_true",
+                    help="打印托盘候选被拒的逐条原因（面积/填充率/宽高比/可达范围）")
     ap.add_argument("--out", default=None,
                     help="叠加图路径；默认 data/vision/preview/detect_<color>.png")
     args = ap.parse_args()
