@@ -52,7 +52,7 @@ def detect(img, color, calib, z_grasp, z_table, max_area, no_tall,
     return found, report, pads
 
 
-def draw(img, found, color, pads=None):
+def draw(img, found, color, pads=None, all_mode=False):
     out = img.copy()
     if pads:
         for name, pad in pads.items():
@@ -69,7 +69,7 @@ def draw(img, found, color, pads=None):
             continue
         bx, by, bw, bh = hit["box"]
         col = BGR.get(name, (255, 255, 255))
-        thick = 3 if name == color else 1
+        thick = 3 if (all_mode or name == color) else 1
         cv2.rectangle(out, (int(bx), int(by)),
                       (int(bx + bw), int(by + bh)), col, thick)
         u, v = hit["uv"]
@@ -79,21 +79,30 @@ def draw(img, found, color, pads=None):
                     (int(bx), max(18, int(by) - 6)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
 
-    hit = found.get(color)
-    if hit:
-        status = ("%s  uv=(%.0f,%.0f) %.0fpx/%.0fmm2 V=%.0f base=(%.0f,%.0f)"
-                  % (color, hit["uv"][0], hit["uv"][1], hit["area"],
-                     hit.get("area_mm2", 0.0), hit["v_mean"],
-                     hit["base"][0], hit["base"][1]))
+    if all_mode:
+        parts = []
+        for name in COLORS:
+            h = found.get(name)
+            parts.append("%s %s" % (name,
+                                    "%.0f" % h.get("area_mm2", 0.0) if h else "-"))
+        status = "  ".join(parts)
     else:
-        status = "%s  NOT FOUND" % color
+        hit = found.get(color)
+        if hit:
+            status = ("%s  uv=(%.0f,%.0f) %.0fpx/%.0fmm2 V=%.0f base=(%.0f,%.0f)"
+                      % (color, hit["uv"][0], hit["uv"][1], hit["area"],
+                         hit.get("area_mm2", 0.0), hit["v_mean"],
+                         hit["base"][0], hit["base"][1]))
+        else:
+            status = "%s  NOT FOUND" % color
     if pads:
         parts = []
         for name in cd.PAD_NAMES:
             p = pads.get(name)
             parts.append("%s纸%s" % (name, "✓" if p else "✗"))
         status += "  pads: " + " ".join(parts)
-    cv2.rectangle(out, (8, 8), (8 + 9 * len(status), 38), (32, 32, 32), -1)
+    bar_w = min(out.shape[1] - 16, 18 + 9 * len(status))
+    cv2.rectangle(out, (8, 8), (8 + bar_w, 38), (32, 32, 32), -1)
     cv2.putText(out, status, (14, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                 (0, 255, 255), 1, cv2.LINE_AA)
     return out, status
@@ -162,29 +171,43 @@ def run_live(args, calib, z_grasp, z_table):
     cv2.resizeWindow(win, 960, 540)
     color = args.color
     last = 0.0
-    print("实时检测（color_detect）：%s；q/Esc 退出，s 保存，c 换色" % color)
+    if args.all:
+        print("实时检测（color_detect）：全部颜色；q/Esc 退出，s 保存")
+    else:
+        print("实时检测（color_detect）：%s；q/Esc 退出，s 保存，c 换色" % color)
     while True:
         ok, img = cap.read()
         if not ok or img is None:
             continue
         found, report, pads = detect(img, color, calib, z_grasp, z_table,
                                      args.max_area, args.no_tall, args.pads)
-        out, status = draw(img, found, color, pads)
+        out, status = draw(img, found, color, pads, all_mode=args.all)
         cv2.imshow(win, out)
         key = cv2.waitKey(1) & 0xFF
         if key in (27, ord("q")):
             break
         if key == ord("s"):
-            save_overlay(out, color, args.out)
+            save_overlay(out, "all" if args.all else color, args.out)
         elif key == ord("c"):
             color = COLORS[(COLORS.index(color) + 1) % len(COLORS)]
             print("颜色 → %s" % color)
         now = time.time()
         if now - last > 1.0:
-            print("  " + status)
-            if found.get(color) is None:
-                for line in report.get(color, [])[-2:]:
-                    print("     · " + line)
+            if args.all:
+                for name in COLORS:
+                    h = found.get(name)
+                    if h:
+                        print("  %-6s ✓ %6.0fpx %6.0fmm² V=%3.0f base=(%+.0f,%+.0f)"
+                              % (name, h["area"], h.get("area_mm2", 0.0),
+                                 h["v_mean"], h["base"][0], h["base"][1]))
+                    else:
+                        why = (report.get(name) or ["无候选"])[-1]
+                        print("  %-6s ✗ %s" % (name, why))
+            else:
+                print("  " + status)
+                if found.get(color) is None:
+                    for line in report.get(color, [])[-2:]:
+                        print("     · " + line)
             last = now
     cap.release()
     cv2.destroyAllWindows()
@@ -196,6 +219,8 @@ def main():
         description="摄像头/图片颜色检测（与 pick.py --auto 同一套判据）")
     ap.add_argument("--image", metavar="PNG", help="读图片；不给则实时摄像头")
     ap.add_argument("--color", default="green", choices=COLORS)
+    ap.add_argument("--all", action="store_true",
+                    help="实时模式下列出全部颜色的检出情况（四色框都画粗、终端每轮打四行）")
     ap.add_argument("--max-area", type=float, default=params.MAX_AREA_PX,
                     help="最大候选面积 px（默认 %.0f；0=不限制）"
                          % params.MAX_AREA_PX)
