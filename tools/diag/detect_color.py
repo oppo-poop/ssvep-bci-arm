@@ -74,15 +74,17 @@ def draw(img, found, color, pads=None):
                       (int(bx + bw), int(by + bh)), col, thick)
         u, v = hit["uv"]
         cv2.drawMarker(out, (int(u), int(v)), col, cv2.MARKER_CROSS, 22, 2)
-        cv2.putText(out, "%s %.0f" % (name, hit["area"]),
+        cv2.putText(out, "%s %.0fpx %.0fmm2" % (name, hit["area"],
+                                               hit.get("area_mm2", 0.0)),
                     (int(bx), max(18, int(by) - 6)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
 
     hit = found.get(color)
     if hit:
-        status = ("%s  uv=(%.0f,%.0f) area=%.0f Vmean=%.0f base=(%.0f,%.0f)"
+        status = ("%s  uv=(%.0f,%.0f) %.0fpx/%.0fmm2 V=%.0f base=(%.0f,%.0f)"
                   % (color, hit["uv"][0], hit["uv"][1], hit["area"],
-                     hit["v_mean"], hit["base"][0], hit["base"][1]))
+                     hit.get("area_mm2", 0.0), hit["v_mean"],
+                     hit["base"][0], hit["base"][1]))
     else:
         status = "%s  NOT FOUND" % color
     if pads:
@@ -131,9 +133,10 @@ def run_image(args, calib, z_grasp, z_table):
     for name in COLORS:
         hit = found.get(name)
         if hit:
-            print("%-5s uv=(%.0f,%.0f) area=%.0f Vmean=%.0f base=(%.0f,%.0f)"
+            print("%-5s uv=(%.0f,%.0f) %.0fpx %.0fmm2 Vmean=%.0f base=(%.0f,%.0f)"
                   % (name, hit["uv"][0], hit["uv"][1], hit["area"],
-                     hit["v_mean"], hit["base"][0], hit["base"][1]))
+                     hit.get("area_mm2", 0.0), hit["v_mean"],
+                     hit["base"][0], hit["base"][1]))
         else:
             print("%-5s 未找到" % name)
             for line in report.get(name, [])[-3:]:
@@ -208,9 +211,10 @@ def main():
     z_grasp, z_table = cd.load_z_planes()
     print("标定：%s" % os.path.join(paths.DATA_VISION, "T_base_cam.npz"))
     print("阈值 material=%s" % params.COLOR_RANGES.get(args.color))
-    print("判据：V均值≥%s；面积 %.0f~%.0f；宽高比 %s；min_shape %.2f"
-          % (cd.V_MEAN_MIN.get(args.color), cd.MIN_AREA, args.max_area,
-             cd.ASPECT_RANGE, cd.MIN_SHAPE))
+    print("判据：V均值≥%s；物理面积 %.0f~%.0f mm²（与距离无关）；"
+          "像素粗筛 %.0f~%.0f；宽高比 %s；min_shape %.2f"
+          % (cd.V_MEAN_MIN.get(args.color), cd.MIN_AREA_MM2, cd.MAX_AREA_MM2,
+             cd.MIN_AREA, args.max_area, cd.ASPECT_RANGE, cd.MIN_SHAPE))
 
     if args.image:
         return run_image(args, calib, z_grasp, z_table)

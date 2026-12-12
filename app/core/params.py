@@ -146,6 +146,12 @@ _DETECT = VISION.get("detect", {})
 TALL_ASPECT_MAX = float(_DETECT.get("tall_aspect_max", 1.25))
 TALL_SOLIDITY_MIN = float(_DETECT.get("tall_solidity_min", 0.78))
 MAX_AREA_PX = float(_DETECT.get("max_area_px", 20000.0))
+#: 物料的**物理**面积判据（mm²）。像素面积随"离相机多远"的平方变，
+#: 同一个 16000px 上限在远/近处折算出的 mm² 能差近 2 倍（2026-12-12 实测
+#: 13420 vs 7092）。物料是固定尺寸的柱子，用 mm² 才稳定；同时也天然和
+#: 托盘（find_pads 用 8000~40000 mm²）分开 —— 柱子约 3~5k，色纸 10k 以上。
+MATERIAL_MIN_AREA_MM2 = float(_DETECT.get("material_min_area_mm2", 1200.0))
+MATERIAL_MAX_AREA_MM2 = float(_DETECT.get("material_max_area_mm2", 8000.0))
 
 
 # ---------------------------------------------------------------- 校验

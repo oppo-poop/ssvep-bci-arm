@@ -49,6 +49,10 @@ V_MEAN_MIN = {n: float(_DETECT.get("v_mean_min", {}).get(n, 130.0))
               for n in NAMES}
 MIN_AREA = float(_DETECT.get("min_area_px", 400.0))
 MAX_AREA = float(_DETECT.get("max_area_px", 16000.0))
+#: 物料的物理面积判据（mm²），与距离无关。像素面积只是它的粗筛。
+#: 柱子 3~5k mm²，色纸 10k+，这一条同时起"别把托盘当物料"的作用。
+MIN_AREA_MM2 = params.MATERIAL_MIN_AREA_MM2
+MAX_AREA_MM2 = params.MATERIAL_MAX_AREA_MM2
 ASPECT_RANGE = tuple(_DETECT.get("aspect_range", (0.30, 2.60)))
 MIN_SHAPE = float(_DETECT.get("min_shape", 1.05))
 BIG_AREA = float(_DETECT.get("big_area_px", 1000.0))
@@ -78,10 +82,14 @@ RANGES = _ranges()
 
 #: 色纸/托盘用**另一套更宽**的 HSV 区间（队友原 PAD_RANGES）。
 #: 物料是固定柱子，可以卡窄；纸是随手买的卡纸，色相跨度大、还会被灯照白。
-#: 红纸和红物料按色相分开：物料红到 164，纸从 165 开始，互不冒充。
+#: 红纸的 H 下限 2026-12-12 从 165 放到 130：现场红纸实测落在 130~165，
+#: 165 起会把整张纸漏掉（`red纸✗ green纸✓ blue纸✓`）。
+#: 代价是红纸与红柱色相重叠，不能再靠 H 区分 —— 改由**物理面积**分开：
+#: 纸 11000~15000 mm²，柱子 5800~8900 mm²，`find_pads` 的 min_area_mm2=8000
+#: 正好卡在中间。换物料尺寸时这条线要跟着重算。
 PAD_NAMES = ("red", "green", "blue")
 PAD_RANGES = {
-    "red":   ([(165, 90, 50)], [(180, 255, 255)]),
+    "red":   ([(130, 90, 50)], [(180, 255, 255)]),
     "green": ([(45, 90, 80)], [(97, 255, 255)]),
     "blue":  ([(98, 90, 50)], [(150, 255, 255)]),
 }
@@ -184,15 +192,22 @@ def blobs(mask, min_area=250.0):
 def find_targets(img, calib, z_grasp, exclude_uv=(), exclude_r=120.0,
                  min_area=None, max_area=None, s_min=None, v_min=None,
                  aspect_range=None, min_shape=None, reach_mm=None,
-                 big_area=None, v_min_mean=None):
+                 big_area=None, v_min_mean=None,
+                 min_area_mm2=None, max_area_mm2=None):
     """每种颜色找一个物料，返回 (found, report)。
 
-    found = {颜色: {'uv','cen','box','base','area','v_mean'} 或 None}
+    found = {颜色: {'uv','cen','box','base','area','area_mm2','v_mean'} 或 None}
     report = {颜色: [被拒候选说明]}，用于调阈值。
+
+    面积判据分两级：`min_area`/`max_area`（像素）是粗筛，只挡极小噪点和
+    整幅背景；真正决定留下的是 `min_area_mm2`/`max_area_mm2`（物理面积）。
+    像素面积随距离平方变化，同一物体挪远一倍面积就掉到 1/4，不能当判据。
     """
     import cv2
     min_area = MIN_AREA if min_area is None else float(min_area)
     max_area = MAX_AREA if max_area is None else float(max_area)
+    min_area_mm2 = MIN_AREA_MM2 if min_area_mm2 is None else float(min_area_mm2)
+    max_area_mm2 = MAX_AREA_MM2 if max_area_mm2 is None else float(max_area_mm2)
     aspect_range = ASPECT_RANGE if aspect_range is None else tuple(aspect_range)
     min_shape = MIN_SHAPE if min_shape is None else float(min_shape)
     big_area = BIG_AREA if big_area is None else float(big_area)
@@ -245,22 +260,33 @@ def find_targets(img, calib, z_grasp, exclude_uv=(), exclude_r=120.0,
                 drop.append("(%4.0f,%4.0f) 面积%5.0f 射线和平面无交点"
                             % (u, v, c["area"]))
                 continue
+            a_mm2 = area_mm2(calib, z_grasp, c["uv"], c["area"])
+            if a_mm2 < min_area_mm2:
+                drop.append("(%4.0f,%4.0f) %dx%d %4.0fmm² < %.0f，太小"
+                            % (u, v, bw, bh, a_mm2, min_area_mm2))
+                continue
+            if max_area_mm2 and a_mm2 > max_area_mm2:
+                drop.append("(%4.0f,%4.0f) %dx%d %5.0fmm² > %.0f，比物料大"
+                            "（色纸/背景布？）"
+                            % (u, v, bw, bh, a_mm2, max_area_mm2))
+                continue
             if reach_mm is not None:
                 x0, x1, y0, y1 = reach_mm
                 if not (x0 <= P[0] <= x1 and y0 <= P[1] <= y1):
                     drop.append("(%4.0f,%4.0f) 面积%5.0f 基座(%+.0f,%+.0f) "
                                 "在工作区外" % (u, v, c["area"], P[0], P[1]))
                     continue
-            kept.append((c, P, v_mean))
+            kept.append((c, P, v_mean, a_mm2))
         report[name] = drop
         if not kept:
             found[name] = None
             continue
         # 同一颜色多个候选：选离底座最近的，而不是面积最大的。
-        c, P, v_mean = min(
+        c, P, v_mean, a_mm2 = min(
             kept, key=lambda t: float(np.hypot(t[1][0], t[1][1])))
         found[name] = {"uv": c["uv"], "cen": c["cen"], "box": c["box"],
-                       "base": P, "area": c["area"], "v_mean": v_mean}
+                       "base": P, "area": c["area"], "area_mm2": a_mm2,
+                       "v_mean": v_mean}
     return found, report
 
 
@@ -272,6 +298,9 @@ def find_targets_adaptive(img, calib, z_grasp, **kw):
         return found, report
     loose = dict(kw)
     loose["min_area"] = min(float(kw.get("min_area") or MIN_AREA), 120.0)
+    #: 只放宽下限。上限仍然守着「比物料大就是色纸」，不然兜底会把托盘放进来。
+    loose["min_area_mm2"] = min(float(kw.get("min_area_mm2") or MIN_AREA_MM2),
+                                600.0)
     _s = kw.get("s_min")
     loose["s_min"] = 70 if _s is None else min(float(_s), 70.0)
     _v = kw.get("v_min")
