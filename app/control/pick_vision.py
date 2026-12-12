@@ -1216,6 +1216,12 @@ def main():
     ap.add_argument("--z-grasp", type=float, default=None, help="抓取平面高度（米，默认读 scene_real.yaml）")
     ap.add_argument("--drop-z", type=float, default=None, help="投放桌面高度（米，默认 z_g - 物高/2）")
     ap.add_argument("--dz", type=float, default=0.0, help="抓取高度微调（米）")
+    ap.add_argument("--place-dxy", nargs=2, type=float, metavar=("DX", "DY"),
+                    default=None,
+                    help="投放点临时微调（基座系 mm）。抓取准、投放整体偏时用它，"
+                         "别改 xy_correction（一改会把抓取带跑）")
+    ap.add_argument("--save-place-dxy", action="store_true",
+                    help="配合 --place-dxy 写回 xy_correction.json 的 place_dx/dy_mm")
     ap.add_argument("--wait", type=float, default=90.0, help="单位姿最长等待秒数（默认 90）")
     ap.add_argument("--tol", type=float, default=15.0, help="到位容差 mm（默认 15）")
     ap.add_argument("--no-force", action="store_true", help="超工作区时不自动加 --force")
@@ -1253,11 +1259,13 @@ def main():
     args.place = "swap"
     args.drop_rect = [0.38, -0.30, 0.60, 0.30]
     args.drop_standoff = 160.0
-    args.place_dxy = None
+    if not hasattr(args, "place_dxy"):      # argparse 已给默认值，别覆盖
+        args.place_dxy = None
     args.place_lift = 0.0
     args.verbose = False
     args.lift_pull_r = 0.0
-    args.save_place_dxy = False
+    if not hasattr(args, "save_place_dxy"):
+        args.save_place_dxy = False
     args.place_dz = None
     args.place_left = [0.46, 0.11]
     args.place_right = [0.46, -0.10]
