@@ -152,12 +152,13 @@ MAX_AREA_PX = float(_DETECT.get("max_area_px", 20000.0))
 #: 托盘（find_pads 用 8000~40000 mm²）分开 —— 柱子约 3~5k，色纸 10k 以上。
 MATERIAL_MIN_AREA_MM2 = float(_DETECT.get("material_min_area_mm2", 1200.0))
 MATERIAL_MAX_AREA_MM2 = float(_DETECT.get("material_max_area_mm2", 11000.0))
-#: 物料区/托盘区在**画面横坐标 u** 上的分界（像素）。现场布局是物料在左、
-#: 托盘在右：柱子 u 470~684，色纸 u 976~1042，中间空 292px，取中点 830。
-#: 原本试过用基座 x，但标定在画面右侧误差大——绿纸明明是画面最右(u=1004)，
-#: 反算出的 x 只有 574，比蓝柱的 593 还小，根本分不开。u 是成像坐标，
-#: 不受这段标定误差影响。0 = 不启用。
-SPLIT_U_PX = float(_DETECT.get("split_u_px", 0.0))
+#: 物料区 / 托盘区在**基座 y** 上的分界（mm）。机械臂的"左右"是 y 轴：
+#: 物料在左、托盘在右，实测柱子 y=+151~+297，红纸 y=-98，天然分在 0 两侧。
+#: 用 y 而不是 x：x 是前后，且标定在画面右缘误差 ≥160mm（绿纸 u=1004 反算出
+#: x=574，比蓝柱还小），拿 x 判左右会被这段误差带偏。
+#: `null` = 不启用（vision.json 里写 null）。
+SPLIT_Y_MM = _DETECT.get("split_y_mm", None)
+SPLIT_Y_MM = None if SPLIT_Y_MM is None else float(SPLIT_Y_MM)
 
 
 # ---------------------------------------------------------------- 校验

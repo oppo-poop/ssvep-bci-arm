@@ -53,10 +53,9 @@ MAX_AREA = float(_DETECT.get("max_area_px", 16000.0))
 #: 柱子 3~5k mm²，色纸 10k+，这一条同时起"别把托盘当物料"的作用。
 MIN_AREA_MM2 = params.MATERIAL_MIN_AREA_MM2
 MAX_AREA_MM2 = params.MATERIAL_MAX_AREA_MM2
-#: 物料区 / 托盘区在**画面横坐标 u** 上的分界（像素），0 = 不启用。
-#: 用 u 而不是基座 x：现场绿纸在画面最右(u=1004)，反算出的基座 x 只有 574，
-#: 比蓝柱(593)还小 —— 标定在画面右缘误差太大，x 分不开，u 可以。
-SPLIT_U_PX = params.SPLIT_U_PX
+#: 物料区 / 托盘区在**基座 y** 上的分界（mm），None = 不启用。
+#: 机械臂的左右是 y 轴：物料在左(y +151~+297)、托盘在右(y 负)。
+SPLIT_Y_MM = params.SPLIT_Y_MM
 ASPECT_RANGE = tuple(_DETECT.get("aspect_range", (0.30, 2.60)))
 MIN_SHAPE = float(_DETECT.get("min_shape", 1.05))
 BIG_AREA = float(_DETECT.get("big_area_px", 1000.0))
@@ -291,10 +290,10 @@ def find_targets(img, calib, z_grasp, exclude_uv=(), exclude_r=120.0,
                             % (u, v, c["area"]))
                 continue
             a_mm2 = area_mm2(calib, z_grasp, c["uv"], c["area"])
-            if SPLIT_U_PX > 0 and u > SPLIT_U_PX:
-                drop.append("(%4.0f,%4.0f) %dx%d %4.0fmm² u=%.0f 在托盘区"
-                            "（>%.0f），不是物料"
-                            % (u, v, bw, bh, a_mm2, u, SPLIT_U_PX))
+            if SPLIT_Y_MM is not None and P[1] < SPLIT_Y_MM:
+                drop.append("(%4.0f,%4.0f) %dx%d %4.0fmm² 基座(%+.0f,%+.0f) "
+                            "在托盘区（y<%.0f），不是物料"
+                            % (u, v, bw, bh, a_mm2, P[0], P[1], SPLIT_Y_MM))
                 continue
             if a_mm2 < min_area_mm2:
                 drop.append("(%4.0f,%4.0f) %dx%d %4.0fmm² < %.0f，太小"
@@ -439,10 +438,10 @@ def _pads_once(img, calib, z_table, min_area_mm2=10000.0,
                         log("  ✗ %s纸 %s 基座(%+.0f,%+.0f) 超出可达范围"
                             % (NAMES_CN.get(name, name), tag, P[0], P[1]))
                     continue
-            if SPLIT_U_PX > 0 and u < SPLIT_U_PX:
+            if SPLIT_Y_MM is not None and P[1] > SPLIT_Y_MM:
                 if log:
-                    log("  ✗ %s纸 %s u=%.0f 在物料区（<%.0f），不是托盘"
-                        % (NAMES_CN.get(name, name), tag, u, SPLIT_U_PX))
+                    log("  ✗ %s纸 %s 基座(%+.0f,%+.0f) 在物料区（y>%.0f），不是托盘"
+                        % (NAMES_CN.get(name, name), tag, P[0], P[1], SPLIT_Y_MM))
                 continue
             if a_mm2 < min_area_mm2:
                 if log:
