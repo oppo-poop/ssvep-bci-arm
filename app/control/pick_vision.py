@@ -1775,8 +1775,9 @@ def main():
         area = hit["area"]
         P_mm = np.array(hit["base"], dtype=np.float64)
         print("颜色检测（color_detect）：uv=(%.0f,%.0f) 面积=%.0f "
-              "V均值=%.0f 基座=(%+.0f,%+.0f) mm"
-              % (uv[0], uv[1], area, hit["v_mean"], P_mm[0], P_mm[1]))
+              "V均值=%.0f 基座=(%+.0f,%+.0f) mm 离基座 %.0fmm"
+              % (uv[0], uv[1], area, hit["v_mean"], P_mm[0], P_mm[1],
+                 float(np.hypot(P_mm[0], P_mm[1]))))
         if lv is not None:
             lv.set_target(uv, area)      # 实时窗口里直接圈出来
             lv.set_status("[1/7] target locked")
